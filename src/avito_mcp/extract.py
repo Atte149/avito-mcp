@@ -106,6 +106,7 @@ SEARCH_CARDS_JS = r"""
       description: dm ? dm.content.slice(0, 400) : '',
       location: tx(c.querySelector('[data-marker="item-address"], [data-marker="item-location"]')),
       date: tx(c.querySelector('[data-marker="item-date"]')),
+      stay_length: ((all.match(/за \d+ (?:сут|ноч)[а-яё]*/) || [''])[0]),
       promoted: /Продвинуто/.test(all),
       seller: sl ? sl.innerText.split('\n')[0].trim() : '',
       seller_url: sl ? new URL(sl.getAttribute('href') || '', location.origin).href.split('?')[0] : '',

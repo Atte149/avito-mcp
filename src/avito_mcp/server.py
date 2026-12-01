@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from avito_mcp import extract
+from avito_mcp import extract, stay
 from avito_mcp.browser import IMAGE_HOSTS, IMAGE_REFERERS, AvitoBrowser, AvitoError, host_allowed
 from avito_mcp.config import load_config
 
@@ -21,7 +21,12 @@ INSTRUCTIONS = """\
 Инструменты работают в отдельном окне Chrome, где пользователь вошёл в свой аккаунт Авито.
 
 Как работать:
-- Готовые инструменты: avito_search (выдача), avito_listing (объявление), avito_my_items (свои объявления).
+- Готовые инструменты: avito_search (выдача), avito_listing (объявление), avito_my_items (свои объявления),
+  avito_categories (рабочие слаги разделов для города).
+- Жильё посуточно: avito_search и avito_listing принимают check_in/check_out (YYYY-MM-DD) и guests —
+  тогда цена показывается за эти даты. Без дат цена «от X» — это не цена: в праздники реальная цена окна
+  может быть в разы выше. Статус booking_status говорит «available_for_dates / unavailable_for_dates /
+  dates_not_applied» — не придумывайте доступность сами.
 - Любая другая страница: avito_open → avito_read (mode="text" — прочитать, mode="snapshot" — получить
   ссылки ref на кнопки и поля) → avito_click / avito_type / avito_press.
 - Полезные адреса: /profile (свои объявления), /profile/messenger (сообщения), /favorites (избранное).
@@ -182,9 +187,16 @@ async def avito_click(ref: str | None = None, text: str | None = None, confirm: 
         label = await _label(locator) or (text or "")
         if RISKY.search(label) and not confirm:
             return _confirmation_needed(label)
-        await locator.scroll_into_view_if_needed(timeout=5000)
-        await locator.click(timeout=10000)
-        return {"done": True, "clicked": label, **await _after_action(page)}
+        clicked_via = "playwright"
+        try:
+            await locator.scroll_into_view_if_needed(timeout=5000)
+            await locator.click(timeout=10000)
+        except Exception:
+            # Animated story carousels and sticky widgets never become "stable" for
+            # Playwright's actionability checks; a dispatched click still works.
+            await locator.evaluate("e => e.click()")
+            clicked_via = "js"
+        return {"done": True, "clicked": label, "clicked_via": clicked_via, **await _after_action(page)}
 
 
 @mcp.tool()
@@ -211,6 +223,11 @@ async def avito_type(ref: str, text: str, submit: bool = False, clear: bool = Tr
         locator = locator.first
         if submit and "messenger" in page.url and not confirm:
             return _confirmation_needed("Отправить сообщение")
+        if await locator.get_attribute("readonly") is not None or await locator.is_disabled():
+            raise AvitoError(
+                "Поле только для чтения (readonly/disabled) — обычно это триггер календаря или меню. "
+                "Кликните по нему через avito_click с тем же ref."
+            )
         if clear:
             # fill() sets the whole value at once; masked inputs drop characters typed key by key
             await locator.fill(text)
@@ -357,9 +374,16 @@ async def avito_search(
     sort: Literal["default", "date", "price_asc", "price_desc"] = "default",
     price_min: int | None = None,
     price_max: int | None = None,
+    check_in: str | None = None,
+    check_out: str | None = None,
+    guests: int = 2,
 ) -> dict:
     """Поиск на Авито. city — часть адреса (sankt-peterburg, moskva, rossiya). category — часть адреса
-    раздела, например predlozheniya_uslug. Возвращает карточки выдачи: позиция, цена, продавец, отзывы, продвижение."""
+    раздела, например predlozheniya_uslug. Возвращает карточки выдачи: позиция, цена, продавец, отзывы, продвижение.
+
+    check_in/check_out (YYYY-MM-DD) — цены за эти даты (жильё посуточно): цена в карточке становится
+    ценой за окно, а не «от X ₽». Если даты не применились, в ответе будет warning с пометкой —
+    не используйте такие цены как цены за даты."""
     path = f"/{city.strip('/')}" + (f"/{category.strip('/')}" if category else "")
     params = [f"q={quote(query)}"]
     if page > 1:
@@ -370,15 +394,74 @@ async def avito_search(
         params.append(f"pmin={price_min}")
     if price_max is not None:
         params.append(f"pmax={price_max}")
+    stay_part = stay.stay_params(check_in, check_out, guests)
     async with browser.lock:
-        tab = await browser.goto(path + "?" + "&".join(params))
+        tab = await browser.goto(path + "?" + "&".join(params + stay_part))
         state = await browser.state(tab)
         if state["blocked"]:
             return state
         cards = await tab.evaluate(extract.SEARCH_CARDS_JS)
         for c in cards:
             c["position"] += (page - 1) * 50
-        return {**state, "count": len(cards), "items": cards}
+        out = {**state, "count": len(cards), "items": cards}
+        warnings: list[str] = []
+        if check_in:
+            nights = stay.nights_between(check_in, check_out)
+            marker = re.compile(rf"за {nights}\s+(?:сут|ноч)")
+            applied = any(marker.search(str(c.get("stay_length") or "") + " " + str(c.get("price_list") or "")) for c in cards)
+            out["dates"] = {"check_in": check_in, "check_out": check_out, "nights": nights, "applied": applied}
+            if not applied:
+                warnings.append(
+                    f"dates_not_confirmed: в карточках нет «за {nights} суток» — даты могли не примениться; "
+                    "проверьте доступность через avito_listing с check_in/check_out."
+                )
+        city_slug = city.strip("/")
+        outside = [c for c in cards if f"/{city_slug}/" not in (c.get("url") or "")]
+        if cards and len(outside) == len(cards):
+            warnings.append(
+                f"results_outside_city: ни одна карточка не из {city_slug} (пример: {outside[0].get('url')}). "
+                "Выдача могла уйти в общий сегмент — уточните category через avito_categories."
+            )
+        elif outside:
+            out["outside_city_count"] = len(outside)
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+
+@mcp.tool()
+async def avito_categories(city: str = "pyatigorsk", url: str | None = None) -> dict:
+    """Рабочие слаги разделов для города: какие пути вроде kvartiry/sdam/posutochno или
+    doma_dachi_kottedzhi/sdam/posutochno сейчас живые. Слаги Авито меняет и не документирует:
+    не угадывайте их, возьмите отсюда. Открывает страницу раздела (по умолчанию посуточные квартиры)
+    и собирает ссылки на соседние разделы; item-страницы и фильтр-хэши отбрасываются."""
+    base = url or f"/{city.strip('/')}/kvartiry/sdam/posutochno"
+    async with browser.lock:
+        page = await browser.goto(base)
+        state = await browser.state(page)
+        if state["blocked"]:
+            return state
+        text = await page.evaluate(extract.PAGE_TEXT_JS, None) or ""
+        used_source = base
+        if "Такой страницы не существует" in text:
+            used_source = f"/{city.strip('/')}"
+            page = await browser.goto(used_source)
+            text = await page.evaluate(extract.PAGE_TEXT_JS, None) or ""
+            if "Такой страницы не существует" in text:
+                raise AvitoError(f"Не нашёл живых разделов для города {city!r}: ни {base}, ни /{city} не открываются")
+        items = await page.evaluate(extract.SNAPSHOT_JS, {"maxItems": 500, "viewportOnly": False})
+        seen: dict[str, str] = {}
+        for it in items:
+            path = stay.clean_category_path(it.get("href") or "", city)
+            if path and path not in seen:
+                seen[path] = (it.get("name") or "").strip()[:60]
+        return {
+            **state,
+            "city": city.strip("/"),
+            "source_url": used_source,
+            "count": len(seen),
+            "categories": [{"path": p, "name": n} for p, n in sorted(seen.items())],
+        }
 
 
 def _section(text: str, start: str, ends: tuple[str, ...]) -> str:
@@ -440,11 +523,24 @@ async def _gallery_photos(page) -> list[str]:
 
 
 @mcp.tool()
-async def avito_listing(url: str | None = None) -> dict:
+async def avito_listing(
+    url: str | None = None,
+    check_in: str | None = None,
+    check_out: str | None = None,
+    guests: int = 2,
+) -> dict:
     """Разбирает объявление: заголовок, цена, прайс, описание, адрес, просмотры, продавец, бейджи, ссылки на фото.
-    Без url — текущая страница."""
+    Без url — текущая страница.
+
+    check_in/check_out (YYYY-MM-DD) — проверка брони на даты: booking_status показывает
+    available_for_dates / unavailable_for_dates / dates_not_applied, блок booking — цены по датам
+    и соседние окна. Когда цена за окно не найдена, сервер сам делает контрольную пробу на дальнюю
+    дату и отличает «занято» от «параметры не применились»."""
     async with browser.lock:
-        page = await browser.goto(url) if url else await browser.page()
+        base = url
+        if not base:
+            base = (await browser.page()).url.split("?")[0]
+        page = await browser.goto(stay.with_stay_params(base, check_in, check_out, guests)) if (url or check_in) else await browser.page()
         state = await browser.state(page)
         if state["blocked"]:
             return state
@@ -452,6 +548,35 @@ async def avito_listing(url: str | None = None) -> dict:
         data["photos"] = await _gallery_photos(page) or data["photos"]
         text = await page.evaluate(extract.PAGE_TEXT_JS, None) or ""
         data.update(_text_sections(text, data))
+        if check_in:
+            booking = stay.parse_booking_text(text)
+            status = stay.booking_status(booking, check_in, check_out)
+            if status == "unresolved_needs_control_probe":
+                ci2, co2 = stay.control_window(check_in)
+                page2 = await browser.goto(stay.with_stay_params(base, ci2, co2, guests))
+                text2 = await page2.evaluate(extract.PAGE_TEXT_JS, None) or ""
+                control = {
+                    "check_in": ci2,
+                    "check_out": co2,
+                    "windows_found": len(stay.parse_booking_text(text2).get("windows", [])),
+                }
+                booking["control_probe"] = control
+                status = stay.booking_status(booking, check_in, check_out, control)
+            booking["selected"] = stay.find_window(booking, check_in, check_out)
+            data["booking"] = booking
+            data["booking_status"] = status
+            if status == "available_for_dates" and booking.get("selected"):
+                data["price_for_stay"] = booking["selected"]["raw"]
+            elif status == "unavailable_for_dates":
+                data["note"] = (
+                    "На эти даты онлайн-брони нет (занято или не сдаётся). "
+                    "Соседние окна с ценами — в booking.windows."
+                )
+            elif status == "dates_not_applied":
+                data["note"] = (
+                    "Календарь не отдал цену даже на контрольную дату: у объявления может не быть "
+                    "онлайн-календаря (бронь по согласованию) либо даты не применились."
+                )
         if not data.get("title") and not data.get("description"):
             data["page_text"] = (await page.evaluate(extract.PAGE_TEXT_JS, None))[:8000]
             data["note"] = "Разметка не распознана — вернул текст страницы."

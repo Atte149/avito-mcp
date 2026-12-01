@@ -170,7 +170,7 @@ uv run --directory /ABS/PATH/avito-mcp avito-mcp
 
 | Инструмент | Параметры | Что делает |
 |---|---|---|
-| `avito_click` | `ref` или `text`; `confirm` | Клик. Для рискованных кнопок нужен `confirm=true`, см. [безопасность](#безопасность) |
+| `avito_click` | `ref` или `text`; `confirm` | Клик. Для рискованных кнопок нужен `confirm=true`, см. [безопасность](#безопасность). Если анимированный виджет (сторя, sticky-панель) не даёт Playwright добраться до элемента, клик выполняется программно — в ответе `clicked_via` |
 | `avito_hover` | `ref` | Наведение курсора: открывает выпадающие меню, например меню аватара |
 | `avito_type` | `ref`, `text`; `clear`; `submit`; `confirm` | Вставляет значение целиком, поэтому поля с масками не теряют символы, и возвращает итоговое значение поля. `submit=true` нажимает Enter; в сообщениях это отправка, нужен `confirm=true` |
 | `avito_replace_text` | `ref`, `find`, `replace`; `drop_empty_line` | Меняет один точный фрагмент в поле или в редакторе описания (Draft.js), остальной текст не трогает. Ошибка, если фрагмент не найден или встречается несколько раз |
@@ -181,8 +181,9 @@ uv run --directory /ABS/PATH/avito-mcp avito-mcp
 
 | Инструмент | Параметры | Что возвращает |
 |---|---|---|
-| `avito_search` | `query`; `city` (`sankt-peterburg`, `moskva`, `rossiya`…); `category` (часть адреса раздела, например `predlozheniya_uslug`); `page`; `sort`: `default` / `date` / `price_asc` / `price_desc`; `price_min`, `price_max` | До 50 карточек на страницу: `id`, `position`, `title`, `url`, `price`, `price_list`, `location`, `promoted`, `seller`, `seller_url`, `seller_score`, `seller_reviews`, `badges`, `photos_in_card` |
-| `avito_listing` | `url` (без него — текущая страница) | `id`, `title`, `price`, `price_list`, `params`, `description`, `address`, `date`, `views`, `seller`, `badges`, `reviews_excerpt`, `photos` (полный размер). Для своих объявлений ещё `owner_stats_7d` |
+| `avito_search` | `query`; `city` (`sankt-peterburg`, `moskva`, `rossiya`…); `category` (часть адреса раздела, например `predlozheniya_uslug`); `page`; `sort`: `default` / `date` / `price_asc` / `price_desc`; `price_min`, `price_max`; `check_in`, `check_out` (`YYYY-MM-DD`), `guests` | До 50 карточек на страницу: `id`, `position`, `title`, `url`, `price`, `price_list`, `stay_length`, `location`, `promoted`, `seller`, `seller_url`, `seller_score`, `seller_reviews`, `badges`, `photos_in_card`. С датами цена в карточке — за окно, а не «от X». Если даты не применились или выдача ушла из указанного города, в ответе `warnings` — тихих сбоев нет |
+| `avito_listing` | `url` (без него — текущая страница); `check_in`, `check_out`, `guests` | `id`, `title`, `price`, `price_list`, `params`, `description`, `address`, `date`, `views`, `seller`, `badges`, `reviews_excerpt`, `photos` (полный размер). Для своих объявлений ещё `owner_stats_7d`. С датами добавляются `booking_status` (`available_for_dates` / `unavailable_for_dates` / `dates_not_applied`), `booking` (цены по датам, соседние окна, отмена, минимум ночей) и `price_for_stay`. Когда цена за окно не найдена, сервер сам делает контрольную пробу на дальнюю дату и отличает «занято» от «даты не применились» |
+| `avito_categories` | `city`; `url` (альтернативная страница раздела) | Живые слаги разделов города (`kvartiry/sdam/posutochno`, `doma_dachi_kottedzhi/sdam/posutochno`…). Слаги Авито меняет и не документирует — не угадывайте их, берите отсюда |
 | `avito_my_items` | `path` (по умолчанию `/profile`; `""` — текущая страница) | Свои объявления активного профиля: `id`, `url`, текст карточки со статистикой и список вкладок кабинета. Вкладку переключают через `avito_click(text=…)`, затем вызывают `avito_my_items(path="")` |
 | `avito_profiles` | — | Профили из меню аватара: номер, слот, текущий или нет, аватар |
 | `avito_switch_profile` | `index` (1 — текущий) | Переключает профиль и открывает его кабинет |

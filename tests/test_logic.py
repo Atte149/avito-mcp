@@ -106,3 +106,125 @@ def test_normalize_marketplace_urls():
     assert normalize_url("http://www.wildberries.ru/x") == "https://www.wildberries.ru/x"
     assert host_allowed("https://basket-12.wbbasket.ru/vol1/part2/3/images/big/1.webp", IMAGE_HOSTS)
     assert host_allowed("https://ir.ozone.ru/s3/multimedia-1/123.jpg", IMAGE_HOSTS)
+
+
+# --- stay: date params, booking-widget text, category slugs (no browser needed) ---
+
+from avito_mcp.browser import AvitoError as _AvitoError  # noqa: E402
+from avito_mcp.stay import (  # noqa: E402
+    booking_status,
+    clean_category_path,
+    control_window,
+    find_window,
+    nights_between,
+    parse_booking_text,
+    stay_params,
+    with_stay_params,
+)
+
+
+def test_stay_params_shape():
+    params = stay_params("2027-01-03", "2027-01-07", guests=2)
+    assert params[1:] == ["checkIn=2027-01-03", "checkOut=2027-01-07"]
+    assert params[0].startswith("guestsDetailed=%7B")
+    assert "%22adultsCount%22%3A2" in params[0]
+    assert nights_between("2027-01-03", "2027-01-07") == 4
+
+
+def test_stay_params_without_dates_is_empty():
+    assert stay_params(None, None) == []
+
+
+def test_stay_params_rejects_bad_input():
+    for ci, co, guests in [("2027-01-03", None, 2), (None, "2027-01-07", 2),
+                           ("03.01.2027", "07.01.2027", 2), ("2027-01-07", "2027-01-03", 2),
+                           ("2027-01-03", "2027-01-07", 0), ("2027-01-03", "2027-01-07", 99)]:
+        with pytest.raises(_AvitoError):
+            stay_params(ci, co, guests)
+
+
+def test_with_stay_params_appends_with_ampersand():
+    assert with_stay_params("https://www.avito.ru/x?q=1", "2027-01-03", "2027-01-07").startswith(
+        "https://www.avito.ru/x?q=1&guestsDetailed="
+    )
+    assert with_stay_params("https://www.avito.ru/x", "2027-01-03", "2027-01-07").startswith(
+        "https://www.avito.ru/x?guestsDetailed="
+    )
+    assert with_stay_params("https://www.avito.ru/x", None, None) == "https://www.avito.ru/x"
+
+
+def test_control_window_is_far_and_fixed_length():
+    assert control_window("2027-01-03") == ("2027-03-04", "2027-03-08")
+
+
+# Real widget text captured from Avito, with word-joiners kept to prove stripping works.
+BOOKING_OK = (
+    "Квартира\nЦены по датам\n"
+    "7 200 ₽ −18%\n23⁠—⁠27 декабря\n"
+    "8 800 ₽\n2⁠—⁠6 января\n"
+    "8 800 ₽\n3⁠—⁠7 января\n"
+    "8 800 ₽\n4⁠—⁠8 января\n"
+    "Забронировать\n+880 бонусов после проживания\n"
+    "Мгновенная бронь без подтверждения\nБесплатная отмена до 28 декабря\n"
+)
+BOOKING_CROSS_MONTH = (
+    "Цены по датам\n10 000 ₽\n31 дек⁠—⁠4 янв\n10 000 ₽\n1⁠—⁠5 января\n"
+    "Забронировать\nОплата после подтверждения брони\nминимум 3 ночи\n"
+)
+BOOKING_DEFAULT = "Цены по датам\n10 000 ₽\n1⁠—⁠2 декабря\n10 000 ₽\n2⁠—⁠3 декабря\nВыбрать даты\nЧтобы уточнить цену\n"
+BOOKING_ABSENT = "Обычное объявление без календаря\nОписание\nРасположение\n"
+
+
+def test_parse_booking_available_windows():
+    b = parse_booking_text(BOOKING_OK)
+    assert b["found"] and b["button"] == "Забронировать"
+    assert b["windows"][0] == {"price": 7200, "from_day": 23, "to_day": 27, "month": "декабря",
+                               "raw": "7 200 ₽ −18% 23—27 декабря"}
+    assert b["windows"][2]["from_day"] == 3 and b["windows"][2]["to_day"] == 7
+    assert b["cancellation"] == "Бесплатная отмена до 28 декабря"
+    assert "Мгновенная бронь" in b["payment"]
+
+
+def test_parse_booking_cross_month_and_rules():
+    b = parse_booking_text(BOOKING_CROSS_MONTH)
+    assert b["windows"][0] == {"price": 10000, "from_day": 31, "to_day": 4, "month": "янв",
+                               "raw": "10 000 ₽ 31 дек—4 янв"}
+    assert b["payment"] == "Оплата после подтверждения брони"
+    assert b["min_nights"] == "минимум 3 ночи"
+
+
+def test_parse_booking_default_state_and_absent():
+    b = parse_booking_text(BOOKING_DEFAULT)
+    assert b["button"] == "Выбрать даты" and [w["from_day"] for w in b["windows"]] == [1, 2]
+    assert parse_booking_text(BOOKING_ABSENT) == {"found": False}
+
+
+def test_find_window_and_status_transitions():
+    b = parse_booking_text(BOOKING_OK)
+    assert find_window(b, "2027-01-03", "2027-01-07")["price"] == 8800
+    assert find_window(b, "2027-01-05", "2027-01-09") is None
+    assert booking_status(b, "2027-01-03", "2027-01-07") == "available_for_dates"
+    assert booking_status(b, "2027-01-05", "2027-01-09") == "unresolved_needs_control_probe"
+    assert booking_status(b, "2027-01-05", "2027-01-09", {"windows_found": 3}) == "unavailable_for_dates"
+    assert booking_status(b, "2027-01-05", "2027-01-09", {"windows_found": 0}) == "dates_not_applied"
+    assert booking_status({"found": False}, "2027-01-03", "2027-01-07") == "no_booking_widget"
+    assert booking_status(b, None, None) == "no_dates_requested"
+
+
+@pytest.mark.parametrize(
+    "href, city, path",
+    [
+        ("/pyatigorsk/kvartiry/sdam/posutochno", "pyatigorsk", "kvartiry/sdam/posutochno"),
+        ("/pyatigorsk/doma_dachi_kottedzhi/sdam/posutochno", "pyatigorsk", "doma_dachi_kottedzhi/sdam/posutochno"),
+        ("/pyatigorsk/kvartiry/sdam/posutochno/nedorogo-ASgBAgICA0SSA8gQ8AeSUrCzFP6hjwM", "pyatigorsk",
+         "kvartiry/sdam/posutochno"),
+        ("/pyatigorsk/kvartiry/1-k._kvartira_25_m_1_krovat_2643549520", "pyatigorsk", None),
+        ("/lermontov/doma_dachi_kottedzhi/2-k._dom_30_m_7643122435", "lermontov", None),
+        ("/pyatigorsk/kvartiry/kvartira-studiya_20_m_1_krovat_7571308043", "pyatigorsk", None),
+        ("/moskva/kvartiry/sdam/posutochno", "pyatigorsk", None),
+        ("/pyatigorsk/kvartiry?cd=1", "pyatigorsk", "kvartiry"),
+        ("/pyatigorsk/", "pyatigorsk", None),
+    ],
+)
+def test_clean_category_path(href, city, path):
+    assert clean_category_path(href, city) == path
